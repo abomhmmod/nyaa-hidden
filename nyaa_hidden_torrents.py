@@ -1,30 +1,33 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-nyaa_hidden_torrents.py
-=======================
-عارض التورنتات المخفية في nyaa.si — يفتح صفحة ويب أنيقة تشبه nyaa وتعرض
-"المخفية فقط".  A pretty, nyaa-like web view of HIDDEN torrents only.
+nyaa_hidden_torrents.py — NyaaWatch
+===================================
+Finds HIDDEN (unlisted) torrents on nyaa.si and sends each new one to a Telegram bot.
+Runs on GitHub Actions (see .github/workflows/scan.yml); this file is the engine.
 
-ماذا يفعل (بكل بساطة):
-  1) يتصل بـ nyaa.si ويجلب أحدث المعرّفات.
-  2) يبحث في "الفجوات" (المعرّفات غير الظاهرة في القوائم) عن التورنتات المخفية.
-  3) يحفظ ما يجده في أرشيف محلي — حتى لا تضيع النتائج القديمة (ترجع للوراء).
-  4) يولّد صفحة HTML جميلة (الأحدث أولًا + بحث + صفحات) ويفتحها في Chrome.
+How a hidden torrent is detected: nyaa ids are sequential; a hidden torrent is absent
+from the listings, the search and the RSS feed, but its /view/{id} page still answers
+HTTP 200 with a grey panel heading (nyaa's own marker for "hidden"). So the scanner
+collects the visible ids, probes the missing ones, and labels:
+    404                 -> deleted / never existed (ignored)
+    200 + grey heading  -> hidden (reported)
+    200 without it      -> exists but unconfirmed (ignored unless --include-unconfirmed)
 
-شغّله بنقرة مزدوجة على اختصار «التورنتات المخفية»، وكل مرة يعرض آخر المخفية.
+Politeness: a delay between requests, exponential backoff on 429/5xx, and a stop after
+several consecutive blocks. Nothing is downloaded; only /view pages are read.
 
-ما هو التورنت "المخفي"؟
-  على nyaa يستطيع الرافع إخفاء التورنت (Hidden): فلا يظهر في الصفحة الرئيسية
-  ولا في البحث ولا في RSS، لكن صفحته المباشرة /view/{id} تعمل للجميع. ومعرّفات
-  nyaa أرقام متسلسلة، فنكتشف المخفي عبر فحص الأرقام المفقودة من القوائم:
-    * 404            -> محذوف/غير موجود (نتجاهله)
-    * 200 + رأس رمادي -> مخفي بثقة عالية (الرأس الرمادي هو علامة nyaa للإخفاء)
-    * 200 بلا رمادي   -> موجود لكن غير مؤكد (قد يكون رفعًا جديدًا/مجهولًا)
+Modes:
+    (default)            scan everything newer than the last scan (state.json "top"),
+                         newest first, saving progress every minute (--max-minutes caps it)
+    --probe ID           print what nyaa answers for one id (diagnostic)
+    --rebuild            rebuild docs/index.html from archive.json, no network
+    --test-notify        send a Telegram test message
+    --send-latest N      send the newest N archived torrents to Telegram
 
-الاستخدام المهذّب: المهلة الافتراضية بين الطلبات تحترم الموقع، مع تراجع تلقائي
-عند الحظر (429)، وإيقاف تلقائي عند تتابع الحظر. الأداة لا تُنزّل أي ملف؛ تقرأ
-صفحات العرض فقط وتعرض لك رابط المغناطيس.
+Telegram credentials come from the environment: TELEGRAM_TOKEN and TELEGRAM_CHAT_ID.
+Console output is English on purpose (Windows consoles garble Arabic); the Telegram
+messages and the HTML page are Arabic.
 """
 
 import argparse
@@ -35,10 +38,8 @@ import json
 import os
 import random
 import re
-import subprocess
 import sys
 import time
-import webbrowser
 import zlib
 from http import cookiejar
 from urllib import error as urlerror
@@ -51,12 +52,12 @@ from urllib import request as urlrequest
 DEFAULT_BASE_URL = "https://nyaa.si"
 
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
-# كل شيء بجانب السكربت في نفس المجلد -> محمول، يُنقل كاملًا دون بقايا.
 DATA_DIR = SCRIPT_DIR
 ARCHIVE_PATH = os.path.join(DATA_DIR, "archive.json")
-HTML_PATH = os.path.join(DATA_DIR, "التورنتات المخفية.html")
 STATE_PATH = os.path.join(DATA_DIR, "state.json")
-CONFIG_PATH = os.path.join(DATA_DIR, "config.json")   # إعدادات الإشعارات (اختياري)
+# The page is published by GitHub Pages from the docs/ folder of the main branch.
+HTML_PATH = os.path.join(DATA_DIR, "docs", "index.html")
+NOTIFY_CAP = 15               # torrents sent per run; the rest wait in state.json "unsent"
 
 USER_AGENT = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
@@ -74,7 +75,6 @@ HEADERS = {
 ROWS_PER_PAGE = 75            # nyaa shows 75 rows per listing page
 LISTING_PAGE_CAP = 100        # nyaa blocks listing pages beyond ~100 (anti-scraping)
 MAX_CONSECUTIVE_BLOCKS = 5    # fail-closed after this many blocks in a row
-MAX_RANGE_SPAN = 5000         # large explicit ranges need --yes
 DISPLAY_PER_PAGE = 30         # hidden torrents shown per page in the HTML
 ARCHIVE_CAP = 500             # keep at most this many (newest) hidden torrents
 CHECKPOINT_SECONDS = 60       # save progress this often while scanning ids
@@ -435,16 +435,13 @@ def save_state(state):
 
 
 # --------------------------------------------------------------------------- #
-# الإشعارات / notifications (Discord webhook + Telegram bot) — اختياري
+# Telegram notifications
 # --------------------------------------------------------------------------- #
-def load_config():
-    # utf-8-sig يتحمّل وجود BOM (كما قد يحفظه Notepad) أو غيابه.
-    try:
-        with open(CONFIG_PATH, "r", encoding="utf-8-sig") as f:
-            data = json.load(f)
-        return data if isinstance(data, dict) else {}
-    except (FileNotFoundError, ValueError):
-        return {}
+def telegram_target():
+    """(token, chat_id) from the environment, or (None, None) when not configured."""
+    tok = (os.environ.get("TELEGRAM_TOKEN") or "").strip()
+    chat = (os.environ.get("TELEGRAM_CHAT_ID") or "").strip()
+    return (tok, chat) if tok and chat else (None, None)
 
 
 _CAT_MAIN_AR = {
@@ -545,54 +542,9 @@ def _telegram_buttons(t):
     return {"inline_keyboard": [row]} if row else None
 
 
-def _discord_embed(t):
-    """بطاقة Discord أنيقة (Embed) لتورنت واحد."""
-    # روابط قصيرة فقط (بلا سلسلة المغناطيس الطويلة): أيقونة مغناطيس قابلة للنقر
-    # تفتح التورنت مباشرة في البرنامج، ورابط لتحميل ملف .torrent.
-    desc = []
-    if t.get("view_url"):
-        desc.append("🧲 [مغناطيس](%s/magnet)" % t["view_url"])
-    if t.get("download_url"):
-        desc.append("⬇️ [‎.torrent](%s)" % t["download_url"])
-    embed = {
-        "title": (t.get("title") or ("#" + str(t.get("id"))))[:250],
-        "color": 0x2F6F4F,
-        "fields": [
-            {"name": "📁 التصنيف",
-             "value": (t.get("category") or "-")[:200], "inline": True},
-            {"name": "📦 الحجم",
-             "value": (t.get("size") or "-")[:60], "inline": True},
-            {"name": "📅 التاريخ",
-             "value": (t.get("date") or "-")[:60], "inline": True},
-            {"name": "🌱 بذور / 🔻 محمّلون",
-             "value": "%s / %s" % (t.get("seeders") or "0",
-                                   t.get("leechers") or "0"), "inline": True},
-        ],
-        "footer": {"text": "Nyaa • #%s" % t.get("id")},
-    }
-    if t.get("view_url"):
-        embed["url"] = t["view_url"]
-    if desc:
-        embed["description"] = "  ·  ".join(desc)
-    return embed
-
-
-def _post_discord(webhook, content=None, embeds=None):
-    payload = {}
-    if content:
-        payload["content"] = content[:1900]
-    if embeds:
-        payload["embeds"] = embeds[:10]  # Discord: حتى 10 بطاقات لكل رسالة.
-    body = json.dumps(payload).encode("utf-8")
-    req = urlrequest.Request(
-        webhook, data=body,
-        headers={"Content-Type": "application/json", "User-Agent": USER_AGENT},
-        method="POST")
-    with urlrequest.urlopen(req, timeout=20) as r:
-        r.read()
-
-
-def _send_telegram(token, chat_id, text, html=False, buttons=None):
+def _send_telegram(token, chat_id, text, html=False, buttons=None, verbose=False):
+    """One sendMessage call. Returns True only when Telegram answered HTTP 200 with ok:true.
+    HTML that Telegram refuses (HTTP 400) is retried once as plain text."""
     url = "https://api.telegram.org/bot%s/sendMessage" % token
     fields = {"chat_id": chat_id, "text": text[:4000],
               "disable_web_page_preview": "true"}
@@ -604,91 +556,90 @@ def _send_telegram(token, chat_id, text, html=False, buttons=None):
                              headers={"User-Agent": USER_AGENT}, method="POST")
     try:
         with urlrequest.urlopen(req, timeout=20) as r:
-            r.read()
+            body = r.read()
+            try:
+                return r.status == 200 and bool(json.loads(body).get("ok"))
+            except ValueError:
+                return False
     except urlerror.HTTPError as e:
-        if not (html and e.code == 400):
-            raise
-        # احتياط: إن رفض تيلغرام التنسيق أُرسلت الرسالة نصًّا عاديًّا.
-        plain = html_module.unescape(_RE_TAGS.sub("", text))
-        _send_telegram(token, chat_id, plain, False, buttons)
+        if html and e.code == 400:
+            plain = html_module.unescape(_RE_TAGS.sub("", text))
+            return _send_telegram(token, chat_id, plain, False, buttons, verbose)
+        if e.code == 429:
+            try:
+                wait = float(json.loads(e.read()).get("parameters", {}).get("retry_after", 5))
+            except Exception:
+                wait = 5.0
+            time.sleep(min(wait, 60) + 1)
+            return _send_telegram(token, chat_id, text, html, buttons, verbose) if wait <= 60 else False
+        if verbose:
+            warn("  [telegram] HTTP %s: %s" % (e.code, e.read()[:200]))
+        return False
+    except (urlerror.URLError, TimeoutError, OSError) as e:
+        if verbose:
+            warn("  [telegram] send failed: %r" % e)
+        return False
 
 
-def _send_all(cfg, text, verbose=False):
-    """يرسل نصًا لكل القنوات المُعدّة؛ يُرجِع True إن نجحت قناة واحدة على الأقل."""
-    ok = False
-    wh = (cfg.get("discord_webhook") or "").strip()
-    tok = (cfg.get("telegram_token") or "").strip()
-    chat = str(cfg.get("telegram_chat_id") or "").strip()
-    if wh:
-        try:
-            _post_discord(wh, text)
-            ok = True
-        except Exception as e:
-            if verbose:
-                warn("  [discord] send failed: %r" % e)
-    if tok and chat:
-        try:
-            _send_telegram(tok, chat, text)
-            ok = True
-        except Exception as e:
-            if verbose:
-                warn("  [telegram] send failed: %r" % e)
-    return ok
+def send_text(text, verbose=False):
+    """Plain text to the bot; True when Telegram accepted it."""
+    tok, chat = telegram_target()
+    if not tok:
+        return False
+    return _send_telegram(tok, chat, text, verbose=verbose)
 
 
 def send_torrents(items, header=None, verbose=False):
-    """يرسل قائمة تورنتات منسّقة: بطاقات Embeds لديسكورد (5 لكل رسالة لاحترام
-    حدود ديسكورد) ونصّ لتيلغرام. يُرجِع عدد التورنتات المُرسلة (0 إن لا قناة)."""
-    cfg = load_config()
-    wh = (cfg.get("discord_webhook") or "").strip()
-    tok = (cfg.get("telegram_token") or "").strip()
-    chat = str(cfg.get("telegram_chat_id") or "").strip()
-    if not items or (not wh and not (tok and chat)):
-        return 0
-    if wh:
-        first = True
-        for i in range(0, len(items), 10):
-            chunk = items[i:i + 10]
-            embeds = [_discord_embed(t) for t in chunk]
-            try:
-                _post_discord(wh, content=(header if first else None),
-                              embeds=embeds)
-            except Exception as e:
-                if verbose:
-                    warn("  [discord] send failed: %r" % e)
-            first = False
-            time.sleep(0.7)
-    if tok and chat:
-        if header and len(items) > 1:
-            try:
-                _send_telegram(tok, chat, re.sub(r"\*\*(.+?)\*\*", r"<b>\1</b>",
-                                                 _h(header)), True)
-            except Exception:
-                pass
-        for t in items:
-            try:
-                _send_telegram(tok, chat, _notify_message(t), True, _telegram_buttons(t))
-            except Exception as e:
-                if verbose:
-                    warn("  [telegram] send failed: %r" % e)
-            time.sleep(0.4)
-    return len(items)
+    """Sends one formatted message per torrent (plus a header when several).
+    Returns the ids Telegram accepted; a torrent whose message failed is NOT in it."""
+    tok, chat = telegram_target()
+    if not items or not tok:
+        return []
+    if header and len(items) > 1:
+        _send_telegram(tok, chat, re.sub(r"\*\*(.+?)\*\*", r"<b>\1</b>", _h(header)), True,
+                       verbose=verbose)
+    sent = []
+    for t in items:
+        if _send_telegram(tok, chat, _notify_message(t), True, _telegram_buttons(t), verbose):
+            sent.append(int(t["id"]))
+        else:
+            warn("  [telegram] not sent, will retry next run: #%s" % t.get("id"))
+        time.sleep(0.4)
+    return sent
 
 
 def notify_new(new_items, verbose=False):
-    """يرسل إشعارًا أنيقًا بكل تورنت مخفي جديد إن كانت الإشعارات مُعدّة."""
-    if not new_items:
-        return
-    items = sorted(new_items, key=lambda x: int(x["id"]), reverse=True)
-    capped = items[:15]
-    header = "🆕 **تورنتات مخفية جديدة على Nyaa** — %d" % len(capped)
-    n = send_torrents(capped, header, verbose)
-    if n and len(items) > 15:
-        cfg = load_config()
-        _send_all(cfg, "➕ و %d تورنت مخفي جديد إضافي — افتح القائمة."
-                  % (len(items) - 15), verbose)
-    if n:
-        info("Sent %d notification(s) about new items." % n)
+    """Sends the new hidden torrents plus any left unsent by earlier runs (state.json "unsent"),
+    newest first, at most NOTIFY_CAP per run. Whatever Telegram did not accept stays in "unsent"
+    for the next run. Returns the number sent now."""
+    st = load_state()
+    unsent = {int(i) for i in st.get("unsent") or []}
+    unsent.update(int(t["id"]) for t in new_items)
+    if not unsent:
+        return 0
+    if not telegram_target()[0]:
+        st["unsent"] = sorted(unsent, reverse=True)
+        save_state(st)
+        warn("[notify] TELEGRAM_TOKEN / TELEGRAM_CHAT_ID not set — %d torrent(s) kept in state.json unsent."
+             % len(unsent))
+        return 0
+    by_id = {int(t["id"]): t for t in load_archive()}
+    by_id.update((int(t["id"]), t) for t in new_items)
+    queue = [by_id[i] for i in sorted(unsent, reverse=True) if i in by_id]
+    batch = queue[:NOTIFY_CAP]
+    header = "🆕 **تورنتات مخفية جديدة على Nyaa** — %d" % len(batch)
+    sent = send_torrents(batch, header, verbose)
+    left = sorted((unsent & set(by_id)) - set(sent), reverse=True)
+    st = load_state()
+    st["unsent"] = left
+    save_state(st)
+    if sent:
+        info("Sent %d notification(s) about new items." % len(sent))
+    if left:
+        info("Still unsent (next run retries): %d" % len(left))
+        if sent and len(queue) > NOTIFY_CAP:
+            send_text("➕ و %d تورنت مخفي جديد إضافي، تصل في الفحص التالي." % len(left), verbose)
+    return len(sent)
 
 
 def merge_archive(old, found, max_keep=ARCHIVE_CAP):
@@ -792,116 +743,6 @@ def probe_candidates(base, candidates, args, checkpoint=None):
     if checkpoint:
         flush()
     return found, deleted, blocks, processed
-
-
-# --------------------------------------------------------------------------- #
-# فحص كل تصنيف على حدة / per-category deep scan
-# --------------------------------------------------------------------------- #
-# التصنيفات الورقية (مرتّبة بالأكبر أولًا حتى يُضبط العمق مبكرًا).
-LEAF_CATS = ["1_2", "1_3", "1_4", "1_1",
-             "4_1", "4_3", "4_4", "4_2",
-             "2_1", "2_2", "3_1", "3_2", "3_3",
-             "5_1", "5_2", "6_1", "6_2"]
-
-
-def page_category(base, cat, hi, stop_lo, args, visible):
-    """صفحات تصنيف واحد؛ يضيف المعرّفات الظاهرة (<=hi) إلى visible ويُرجِع أصغر معرّف."""
-    v = args.verbose
-    cmin = None
-    p = 0
-    while p < LISTING_PAGE_CAP:
-        p += 1
-        url = base + ("/?c=%s&p=%d" % (cat, p))
-        try:
-            status, body = http_get(url, args.timeout, min(args.retries, 1),
-                                    args.delay, v)
-        except RuntimeError:
-            break
-        if status != 200:
-            break  # 404 = تجاوزنا آخر صفحة لهذا التصنيف، 403 = حدّ الموقع
-        ids = [int(x) for x in _RE_VIEW_ID.findall(body)]
-        if not ids:
-            break
-        for i in ids:
-            if i <= hi:
-                visible.add(i)
-        pmin = min(ids)
-        if cmin is None or pmin < cmin:
-            cmin = pmin
-        pause(args.delay)
-        if stop_lo is not None and pmin <= stop_lo:
-            break
-    return cmin
-
-
-def scan_by_category(args):
-    """يبني خريطة الظاهرة من كل تصنيف على حدة للوصول لعمق أكبر، ثم يفحص الفجوات."""
-    base = args.base_url.rstrip("/")
-    v = args.verbose
-    warm_up(base, args.timeout, v)
-    info("Fetching the latest id ...")
-    max_id, rss_ids = rss_max_id(base, args.timeout, args.retries, args.delay, v)
-    if max_id is None:
-        raise RuntimeError("Could not determine the latest id — check your connection.")
-    hi = max_id
-    visible = set(i for i in rss_ids if i <= hi)
-    covered = []
-    target_lo = None
-    info("Scanning %d categories to build the visible-id map (may take several minutes)..."
-         % len(LEAF_CATS))
-    for idx, cat in enumerate(LEAF_CATS, 1):
-        info("  [%d/%d] category %s ..." % (idx, len(LEAF_CATS), cat))
-        cmin = page_category(base, cat, hi, target_lo, args, visible)
-        if cmin is not None:
-            covered.append(cmin)
-            target_lo = max(covered)
-    if not covered:
-        raise RuntimeError("Could not build the category map (the site may be blocking temporarily).")
-    lo = max(covered)
-    candidates = [i for i in range(lo, hi + 1) if i not in visible]
-    info("Covered range [%d .. %d] (depth %d) — visible: %d — missing to scan: %d"
-         % (lo, hi, hi - lo, len(visible), len(candidates)))
-    found, deleted, blocks, _ = probe_candidates(base, candidates, args)
-    stats = {"probed": len(candidates), "deleted": deleted, "blocks": blocks,
-             "found": len(found), "max_id": max_id, "lo": lo, "hi": hi}
-    return found, stats
-
-
-# --------------------------------------------------------------------------- #
-# بحث أعمق بالمعرّفات / resumable ID backfill (FartCloud's idea)
-# --------------------------------------------------------------------------- #
-def scan_backfill(args):
-    """يفحص معرّفات أقدم واحدًا واحدًا (تحت منطقة القوائم) ويُكمل من حيث وقف.
-    لا حدّ للعمق لأن /view/{id} غير محدود بالصفحات؛ المخفي نادر (~0.6%)."""
-    base = args.base_url.rstrip("/")
-    v = args.verbose
-    warm_up(base, args.timeout, v)
-    info("Fetching the latest id ...")
-    max_id, _ = rss_max_id(base, args.timeout, args.retries, args.delay, v)
-
-    st = load_state()
-    frontier = st.get("frontier")
-    if frontier is None:
-        ids = [int(t["id"]) for t in load_archive()]
-        frontier = min(ids) if ids else (max_id or 1)
-        info("No saved checkpoint — starting from the bottom of what we collected: %d" % frontier)
-
-    chunk = max(1, args.backfill)
-    hi_b = frontier - 1
-    lo_b = max(1, frontier - chunk)
-    if hi_b < 1:
-        info("Reached the beginning of nyaa — nothing older than this.")
-        return [], {"probed": 0, "deleted": 0, "blocks": 0, "found": 0,
-                    "max_id": max_id, "lo": frontier, "hi": frontier}
-
-    candidates = list(range(hi_b, lo_b - 1, -1))   # تنازليًا: الأحدث أولًا
-    info("Deep id backfill: from %d down to %d (%d ids). "
-         "Hidden torrents are rare, so only a few may show per batch." % (hi_b, lo_b, len(candidates)))
-    found, deleted, blocks, processed = probe_candidates(base, candidates, args)
-    lowest = candidates[processed - 1] if processed > 0 else frontier
-    stats = {"probed": processed, "deleted": deleted, "blocks": blocks,
-             "found": len(found), "max_id": max_id, "lo": lowest, "hi": hi_b}
-    return found, stats
 
 
 # --------------------------------------------------------------------------- #
@@ -1014,51 +855,20 @@ def _scan_pending(args, base, max_id, rss_ids):
 # الفحص / scan
 # --------------------------------------------------------------------------- #
 def scan(args):
+    """Everything newer than the last scan (state.json "top"), newest first, with progress
+    saved every minute (see _scan_pending). Raises RuntimeError when nyaa cannot be reached."""
     base = args.base_url.rstrip("/")
     v = args.verbose
     warm_up(base, args.timeout, v)
 
     info("Fetching the latest ids from nyaa.si ...")
     max_id, rss_ids = rss_max_id(base, args.timeout, args.retries, args.delay, v)
-
-    if args.range:
-        lo, hi = sorted(args.range)
-    else:
-        if max_id is None:
-            # احتياط: جرّب الصفحة الأولى مباشرة
-            _, m, _ = collect_visible(base, 0, 10**12, args.timeout,
-                                      args.retries, args.delay, v)
-            max_id = m
-        if max_id is None:
-            raise RuntimeError("Could not determine the latest id — check your connection.")
-        hi = max_id
-        if not args.deep:
-            # الوضع المعتاد: كل الجديد منذ آخر مرة مهما طالت المدة، الأحدث أولًا،
-            # مع حفظ التقدّم أولًا بأول (انظر _scan_pending).
-            return _scan_pending(args, base, max_id, rss_ids)
-        lo = 1  # عمق كبير؛ سيُقصّ تلقائيًا إلى أقصى ما تسمح به القوائم.
-
-    info("Latest id: %s — scanning range [%d .. %d]" % (max_id, lo, hi))
-
-    visible, lst_max, covered_min = collect_visible(
-        base, lo, hi, args.timeout, args.retries, args.delay, v)
-    visible |= {i for i in rss_ids if lo <= i <= hi}
-    if lst_max and (max_id is None or lst_max > max_id):
-        max_id = lst_max
-    # البحث العميق/النطاق يلتزم بما غطّته القوائم. أما الوضع المعتاد فيُكمل تحت
-    # منطقة القوائم بالمعرّفات لجلب كل ما تراكم أثناء غيابك (العلامة الرمادية
-    # تمنع أي نتيجة خاطئة)، مع تنبيه إن طالت الغيبة.
-    if covered_min is not None and covered_min > lo:
-        lo = covered_min
-
-    candidates = [i for i in range(lo, hi + 1) if i not in visible]
-    info("Visible ids in range: %d — missing ids to scan: %d"
-         % ((hi - lo + 1) - len(candidates), len(candidates)))
-
-    found, deleted, blocks, _ = probe_candidates(base, candidates, args)
-    stats = {"probed": len(candidates), "deleted": deleted, "blocks": blocks,
-             "found": len(found), "max_id": max_id, "lo": lo, "hi": hi}
-    return found, stats
+    if max_id is None:
+        # fallback: the first listing page
+        _, max_id, _ = collect_visible(base, 0, 10**12, args.timeout, args.retries, args.delay, v)
+    if max_id is None:
+        raise RuntimeError("Could not determine the latest id — check your connection.")
+    return _scan_pending(args, base, max_id, rss_ids)
 
 
 # --------------------------------------------------------------------------- #
@@ -1113,7 +923,7 @@ footer{text-align:center;color:#999;font-size:12px;padding:18px}
   <div class="spacer"></div>
   <input id="search" type="search" placeholder="🔍 ابحث بالاسم أو التصنيف...">
 </div>
-<div class="note">آخر تحديث: <b id="generated"></b> — يُعرض <b id="perpage">30</b> في كل صفحة، وتنتقل للوراء بالأزرار أسفل الجدول. لتحديث القائمة: شغّل اختصار «التورنتات المخفية»، ولجمع أكبر عدد ممكن دفعة واحدة شغّل «بحث عميق».</div>
+<div class="note">آخر إضافة إلى الأرشيف: <b id="generated"></b> — يُعرض <b id="perpage">30</b> في كل صفحة، وتنتقل للوراء بالأزرار أسفل الجدول. تُحدَّث هذه الصفحة وحدها كلّما وجد الفحص تورنتًا مخفيًّا جديدًا.</div>
 <div class="wrap">
   <table class="t">
     <thead><tr>
@@ -1130,7 +940,7 @@ footer{text-align:center;color:#999;font-size:12px;padding:18px}
     <button id="last">الأقدم ⏭</button>
   </div>
 </div>
-<footer>أداة محلية لاكتشاف التورنتات المخفية في nyaa.si — للاستخدام الشخصي والتعليمي.</footer>
+<footer>NyaaWatch — التورنتات المخفية في nyaa.si، يفحصها GitHub Actions ويرسل الجديد إلى تيلغرام. للاستخدام الشخصيّ.</footer>
 <script>
 const DATA = __DATA__;
 const META = __META__;
@@ -1197,34 +1007,10 @@ def build_html(archive, new_count, per_page=DISPLAY_PER_PAGE):
     page = (HTML_TEMPLATE.replace("__DATA__", data_json)
             .replace("__META__", meta_json)
             .replace("__PER__", str(int(per_page))))
-    os.makedirs(DATA_DIR, exist_ok=True)
+    os.makedirs(os.path.dirname(HTML_PATH), exist_ok=True)
     with open(HTML_PATH, "w", encoding="utf-8") as f:
         f.write(page)
     return HTML_PATH
-
-
-def open_in_browser(path):
-    url = "file:///" + os.path.abspath(path).replace("\\", "/")
-    candidates = [
-        os.path.join(os.environ.get("PROGRAMFILES", r"C:\Program Files"),
-                     r"Google\Chrome\Application\chrome.exe"),
-        os.path.join(os.environ.get("PROGRAMFILES(X86)", r"C:\Program Files (x86)"),
-                     r"Google\Chrome\Application\chrome.exe"),
-        os.path.join(os.environ.get("LOCALAPPDATA", ""),
-                     r"Google\Chrome\Application\chrome.exe"),
-    ]
-    for exe in candidates:
-        if exe and os.path.exists(exe):
-            try:
-                subprocess.Popen([exe, url])
-                return True
-            except Exception:
-                pass
-    try:
-        webbrowser.open(url)
-        return True
-    except Exception:
-        return False
 
 
 # --------------------------------------------------------------------------- #
@@ -1232,31 +1018,23 @@ def open_in_browser(path):
 # --------------------------------------------------------------------------- #
 def build_parser():
     p = argparse.ArgumentParser(
-        description="Show hidden torrents on nyaa.si in a clean web page.")
+        description="Find hidden torrents on nyaa.si and send the new ones to Telegram.")
     p.add_argument("--window", type=int, default=3000,
-                   help="Number of latest ids to scan for new items (default 3000).")
-    p.add_argument("--rebuild", action="store_true",
-                   help="Rebuild the page from the archive only, no internet.")
-    p.add_argument("--deep", action="store_true",
-                   help="Deep scan: scans the full depth nyaa allows (~7700 ids).")
-    p.add_argument("--by-category", dest="by_category", action="store_true",
-                   help="Very deep scan: sweeps each category separately to reach greater depth (~2x).")
-    p.add_argument("--backfill", type=int, default=0, metavar="N",
-                   help="Deep id backfill: scans N older ids (e.g. 3000) "
-                        "and resumes from where it stopped each time (bypasses the page limit entirely).")
-    p.add_argument("--watch", type=int, default=0, metavar="MIN",
-                   help="Auto-watch: scans every MIN minutes continuously and sends alerts "
-                        "(no scheduled task — just leave the window open).")
+                   help="First run only: how many latest ids to scan (default 3000). "
+                        "Later runs continue from state.json.")
     p.add_argument("--max-minutes", dest="max_minutes", type=int, default=0, metavar="MIN",
                    help="Stop scanning after MIN minutes and continue from there next run "
                         "(progress is saved every minute anyway). 0 = no limit.")
-    p.add_argument("--range", nargs=2, type=int, metavar=("START", "END"),
-                   help="Scan an explicit id range instead of --window.")
-    p.add_argument("--yes", "--force", dest="yes", action="store_true",
-                   help="Confirm scanning a large range (over %d)." % MAX_RANGE_SPAN)
+    p.add_argument("--rebuild", action="store_true",
+                   help="Rebuild docs/index.html from the archive only, no internet.")
+    p.add_argument("--probe", type=int, metavar="ID",
+                   help="Scan a single id and print its data (diagnostic).")
+    p.add_argument("--test-notify", dest="test_notify", action="store_true",
+                   help="Send a Telegram test message to verify the secrets.")
+    p.add_argument("--send-latest", dest="send_latest", type=int, default=0, metavar="N",
+                   help="Send the latest N hidden torrents from the archive to Telegram.")
     p.add_argument("--per-page", dest="per_page", type=int, default=DISPLAY_PER_PAGE,
-                   help="Number of torrents shown per page (default %d)."
-                        % DISPLAY_PER_PAGE)
+                   help="Number of torrents shown per page (default %d)." % DISPLAY_PER_PAGE)
     p.add_argument("--max-keep", dest="max_keep", type=int, default=ARCHIVE_CAP,
                    help="Maximum number kept in the archive (default %d)." % ARCHIVE_CAP)
     p.add_argument("--delay", type=float, default=1.0,
@@ -1269,22 +1047,15 @@ def build_parser():
                    help="Also include existing-but-unconfirmed ones (200 with no gray cue).")
     p.add_argument("--base-url", default=DEFAULT_BASE_URL,
                    help="Base URL (default %s)." % DEFAULT_BASE_URL)
-    p.add_argument("--no-open", action="store_true",
-                   help="Do not open the browser (for testing).")
-    p.add_argument("--probe", type=int, metavar="ID",
-                   help="Scan a single id and print its data (diagnostic).")
-    p.add_argument("--test-notify", dest="test_notify", action="store_true",
-                   help="Send a test message to Discord/Telegram to verify the setup.")
-    p.add_argument("--send-latest", dest="send_latest", type=int, default=0,
-                   metavar="N",
-                   help="Send the latest N hidden torrents from the archive, formatted, to Discord/Telegram.")
     p.add_argument("-v", "--verbose", action="store_true",
                    help="Verbose log.")
     return p
 
 
 def _commit_found(args, items):
-    """يدمج ما وُجد في الأرشيف ويحفظه ويرسل إشعارًا بالجديد منه؛ يُرجِع عدد الجديد."""
+    """Merges what was found into the archive, saves it, then sends the new ones.
+    Sending is recorded only when Telegram accepts a message (see notify_new);
+    the rest wait in state.json "unsent". Returns the number of new torrents."""
     archive = load_archive()
     existing_ids = {int(t["id"]) for t in archive}
     new_items = [t for t in items if int(t.get("id", -1)) not in existing_ids]
@@ -1293,28 +1064,28 @@ def _commit_found(args, items):
     try:
         notify_new(new_items, args.verbose)
     except Exception as e:
-        if args.verbose:
-            warn("[notify] error: %r" % e)
+        warn("[notify] error: %r — the unsent list in state.json keeps them for the next run." % e)
     return new_count
 
 
 def _finalize(args, found, stats):
-    """يدمج النتائج، يحفظ الأرشيف والحالة، يرسل الإشعارات، ويبني الصفحة (دون فتحها).
-    يُرجِع (new_count, total, html_path). الفحص المعتاد يحفظ أولًا بأول بنفسه."""
+    """Merges the results and rebuilds the page when the archive changed.
+    Returns (new_count, total, html_path or None). The normal scan commits as it goes."""
     if stats.get("committed"):
         new_count = stats.get("new", 0)
     else:
         new_count = _commit_found(args, found)
-        if not args.range:
-            st = load_state()
-            if stats.get("lo"):
-                prev = st.get("frontier")
-                st["frontier"] = stats["lo"] if prev is None else min(prev, stats["lo"])
-            if not (args.backfill and args.backfill > 0) and stats.get("max_id"):
-                st["top"] = max(stats["max_id"], st.get("top") or 0)
-            save_state(st)
+        st = load_state()
+        if stats.get("lo"):
+            prev = st.get("frontier")
+            st["frontier"] = stats["lo"] if prev is None else min(prev, stats["lo"])
+        if stats.get("max_id"):
+            st["top"] = max(stats["max_id"], st.get("top") or 0)
+        save_state(st)
     archive = load_archive()
-    path = build_html(archive, new_count, args.per_page)
+    path = None
+    if new_count or not os.path.exists(HTML_PATH):
+        path = build_html(archive, new_count, args.per_page)
     return new_count, len(archive), path
 
 
@@ -1323,7 +1094,6 @@ def main(argv=None):
     args = build_parser().parse_args(argv)
     base = args.base_url.rstrip("/")
 
-    # وضع التشخيص: فحص معرّف واحد
     if args.probe is not None:
         warm_up(base, args.timeout, args.verbose)
         status, body = http_get("%s/view/%d" % (base, args.probe),
@@ -1334,29 +1104,19 @@ def main(argv=None):
                              ensure_ascii=False, indent=2))
         return 0
 
-    # وضع إعادة البناء: يبني الصفحة من الأرشيف المحفوظ دون أي اتصال بالإنترنت.
     if args.rebuild:
         archive = load_archive()
         path = build_html(archive, 0, args.per_page)
-        info("Built the page from the archive (%d hidden torrents)." % len(archive))
-        if not args.no_open:
-            if open_in_browser(path):
-                info("Opened the page in the browser. ✅")
-            else:
-                warn("Open the file manually:\n%s" % path)
+        info("Built the page from the archive (%d hidden torrents): %s" % (len(archive), path))
         return 0
 
-    # وضع اختبار الإشعارات: يرسل رسالة تجريبية للتأكد من صحة الإعداد.
     if args.test_notify:
-        cfg = load_config()
-        if _send_all(cfg, "✅ اختبار: إشعارات «التورنتات المخفية» تعمل بنجاح!", True):
-            info("Test message sent — check Discord/Telegram.")
-        else:
-            warn("Not sent. Check config.json (discord_webhook or "
-                 "telegram_token + telegram_chat_id).")
-        return 0
+        if send_text("✅ اختبار: إشعارات «مراقب نياا» تعمل.", True):
+            info("Test message sent — check Telegram.")
+            return 0
+        warn("Not sent. Check TELEGRAM_TOKEN and TELEGRAM_CHAT_ID.")
+        return 1
 
-    # وضع إرسال آخر N: يرسل أحدث N تورنت مخفي من الأرشيف بشكل منسّق.
     if args.send_latest and args.send_latest > 0:
         items = sorted(load_archive(), key=lambda x: int(x["id"]),
                        reverse=True)[:args.send_latest]
@@ -1364,60 +1124,12 @@ def main(argv=None):
             warn("The archive is empty — nothing to send.")
             return 0
         header = "📥 **آخر %d تورنت مخفي على Nyaa**" % len(items)
-        n = send_torrents(items, header, True)
-        if n:
-            info("Sent %d torrents, formatted, to Discord/Telegram." % n)
-        else:
-            warn("Not sent — check config.json.")
-        return 0
-
-    if args.range:
-        lo, hi = sorted(args.range)
-        if lo < 1:
-            build_parser().error("--range ids must be >= 1")
-        if (hi - lo + 1) > MAX_RANGE_SPAN and not args.yes:
-            build_parser().error(
-                "Large range (%d ids) — add --yes to confirm." % (hi - lo + 1))
-
-    # وضع المراقبة التلقائية: حلقة تبقى تعمل ما دامت النافذة مفتوحة (ليست مهمة مجدولة).
-    if args.watch and args.watch > 0:
-        info("Auto-watch mode: scanning every %d minutes. Leave this window open "
-             "and alerts will reach you automatically (no scheduled task). "
-             "To stop: close the window or press Ctrl+C." % args.watch)
-        _cfg = load_config()
-        _has = bool((_cfg.get("discord_webhook") or "").strip() or
-                    ((_cfg.get("telegram_token") or "").strip() and
-                     str(_cfg.get("telegram_chat_id") or "").strip()))
-        if not _has:
-            warn("[notice] Notifications are not configured in config.json yet — fill in "
-                 "discord_webhook or telegram_token+chat_id to receive messages.")
-        cycle = 0
-        while True:
-            cycle += 1
-            try:
-                found, stats = scan(args)
-                nc, total, _ = _finalize(args, found, stats)
-                info("[scan %d @ %s] new: %d — total: %d — next scan in "
-                     "%d minutes" % (cycle, time.strftime("%H:%M:%S"), nc, total,
-                                   args.watch))
-            except KeyboardInterrupt:
-                info("\nWatch stopped.")
-                return 0
-            except Exception as e:
-                warn("[scan %d] failed: %r — will retry next cycle." % (cycle, e))
-            try:
-                time.sleep(args.watch * 60)
-            except KeyboardInterrupt:
-                info("\nWatch stopped.")
-                return 0
+        sent = send_torrents(items, header, True)
+        info("Sent %d of %d torrents to Telegram." % (len(sent), len(items)))
+        return 0 if len(sent) == len(items) else 1
 
     try:
-        if args.backfill and args.backfill > 0:
-            found, stats = scan_backfill(args)
-        elif args.by_category:
-            found, stats = scan_by_category(args)
-        else:
-            found, stats = scan(args)
+        found, stats = scan(args)
     except RuntimeError as e:
         warn("[error] %s" % e)
         return 2
@@ -1425,17 +1137,20 @@ def main(argv=None):
         warn("\n[stopped]")
         return 130
 
+    # Anything left unsent by an earlier run goes out even when this scan found nothing new.
+    if not stats.get("new") and (load_state().get("unsent") or []):
+        try:
+            notify_new([], args.verbose)
+        except Exception as e:
+            warn("[notify] error: %r" % e)
+
     new_count, total, path = _finalize(args, found, stats)
     info("")
     info("Result: found %d in this scan (%d new) — "
          "archive total: %d — deleted/404: %d"
          % (stats["found"], new_count, total, stats["deleted"]))
-    info("Page built: %s" % path)
-    if not args.no_open:
-        if open_in_browser(path):
-            info("Opened the page in the browser. ✅")
-        else:
-            warn("Could not open the browser automatically — open the file manually:\n%s" % path)
+    if path:
+        info("Page rebuilt: %s" % path)
     return 0
 
 
