@@ -484,7 +484,7 @@ def _short_magnet(t):
 
 
 def _notify_message(t):
-    """رسالة تيلغرام منسّقة (HTML) لتورنت واحد."""
+    """رسالة تيليغرام منسّقة (HTML) لتورنت واحد."""
     title = t.get("title") or ("#" + str(t.get("id")))
     sub = (t.get("submitter") or "").strip()
     head = ["🆕 <b>تورنت مخفيّ جديد على Nyaa</b>", "", "<b>%s</b>" % _h(title), ""]
@@ -940,7 +940,7 @@ footer{text-align:center;color:#999;font-size:12px;padding:18px}
     <button id="last">الأقدم ⏭</button>
   </div>
 </div>
-<footer>NyaaWatch — التورنتات المخفية في nyaa.si، يفحصها GitHub Actions ويرسل الجديد إلى تيلغرام. للاستخدام الشخصيّ.</footer>
+<footer>NyaaWatch — التورنتات المخفية في nyaa.si، يفحصها GitHub Actions ويرسل الجديد إلى تيليغرام. للاستخدام الشخصيّ.</footer>
 <script>
 const DATA = __DATA__;
 const META = __META__;
@@ -1111,7 +1111,7 @@ def main(argv=None):
         return 0
 
     if args.test_notify:
-        if send_text("✅ اختبار: إشعارات «مراقب نياا» تعمل.", True):
+        if send_text("✅ اختبار: إشعارات «مراقب nyaa» تعمل.", True):
             info("Test message sent — check Telegram.")
             return 0
         warn("Not sent. Check TELEGRAM_TOKEN and TELEGRAM_CHAT_ID.")
